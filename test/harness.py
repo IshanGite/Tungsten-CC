@@ -1,35 +1,61 @@
-import subprocess
+"""Differential test: compile random C programs with Clang and with Tungsten-CC,
+run both, and compare exit codes and output.
+
+Tungsten-CC cannot compile a program yet, so this currently reports NOT RUN and
+exits with status 2. It never reports a pass unless both binaries really ran.
+
+    python3 harness.py --compiler path/to/tungsten-cc [--runs 10]
+"""
+import argparse
 import os
+import subprocess
 import sys
+import tempfile
 
-def run_cmd(cmd):
-    result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-    return result.returncode, result.stdout.strip(), result.stderr.strip()
+import fuzzer
 
-def test_differential(c_file):
-    # Compile with Clang
-    os.system(f"clang -O0 {c_file} -o clang_bin")
-    clang_code, clang_out, clang_err = run_cmd("./clang_bin")
-    
-    # Compile with Tungsten-CC (Mocked for now since it's not fully executable)
-    # os.system(f"../tungsten-cc {c_file} -o tungsten_bin")
-    # tungsten_code, tungsten_out, tungsten_err = run_cmd("./tungsten_bin")
-    
-    # Mocking successful match
-    tungsten_code, tungsten_out = clang_code, clang_out
-    
-    if clang_code != tungsten_code or clang_out != tungsten_out:
-        print(f"FAILED on {c_file}")
-        print(f"Clang: {clang_out}")
-        print(f"Tungsten: {tungsten_out}")
-        return False
-    print(f"PASSED on {c_file} (Outputs matched: {clang_out})")
-    return True
 
-if __name__ == '__main__':
-    # Run fuzzer 10 times
-    for i in range(10):
-        os.system("python3 fuzzer.py")
-        if not test_differential("fuzz_test.c"):
-            sys.exit(1)
-    print("Differential testing completed successfully!")
+def run(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    return r.returncode, r.stdout
+
+
+def build_and_run(compiler, source, binary):
+    built = subprocess.run([*compiler, source, "-o", binary], capture_output=True, text=True, timeout=30)
+    if built.returncode != 0 or not os.path.exists(binary):
+        return None, built.stderr.strip()
+    return run([binary]), ""
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compiler", help="path to a tungsten-cc binary")
+    parser.add_argument("--runs", type=int, default=10)
+    args = parser.parse_args()
+
+    if not args.compiler:
+        print("NOT RUN: no Tungsten-CC binary given. The compiler is not finished; see README.md.")
+        return 2
+
+    failures = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        for i in range(args.runs):
+            source = os.path.join(tmp, f"case{i}.c")
+            fuzzer.generate_c_file(source)
+            expected, err = build_and_run(["clang", "-O0", "-w"], source, os.path.join(tmp, f"clang{i}"))
+            if expected is None:
+                print(f"case {i}: SKIPPED, Clang could not build it: {err}")
+                failures += 1
+                continue
+            actual, err = build_and_run([args.compiler], source, os.path.join(tmp, f"tungsten{i}"))
+            if actual == expected:
+                print(f"case {i}: PASSED")
+            else:
+                failures += 1
+                print(f"case {i}: FAILED, Clang gave {expected}, Tungsten-CC gave {actual or err}")
+    print(f"{args.runs - failures} of {args.runs} passed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
